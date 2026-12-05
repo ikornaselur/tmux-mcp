@@ -1,14 +1,20 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use rmcp::{
-    ServerHandler, ServiceExt,
-    handler::server::wrapper::Parameters,
-    model::{ServerCapabilities, ServerConfig},
+    ErrorData as McpError, ServerHandler, ServiceExt,
+    handler::server::{tool::ToolCallContext, wrapper::Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
+        CreateTaskResult, GetTaskParams, GetTaskResult, ServerCapabilities, ServerConfig,
+        UpdateTaskParams,
+    },
     service::{RequestContext, RoleServer},
+    task_manager::{TaskExit, TaskManager, TaskOptions},
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
 };
@@ -29,12 +35,13 @@ const DEFAULT_WATCH_TIMEOUT_SECS: u64 = 600;
 // Claude Code aborts a stdio tool call that sends nothing for 30 minutes.
 const MAX_WATCH_TIMEOUT_SECS: u64 = 25 * 60;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct TmuxMcp {
     /// The pane ID (e.g. %47) this server process is running in, from $TMUX_PANE.
     current_pane_id: Option<String>,
     /// Last pane contents returned by watch_pane, keyed by pane ID.
     watch_baselines: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    tasks: TaskManager,
 }
 
 // -- Helper types and functions --
@@ -167,6 +174,14 @@ struct WatchPaneRequest {
     timeout_secs: Option<u64>,
 }
 
+impl WatchPaneRequest {
+    fn timeout_secs(&self) -> u64 {
+        self.timeout_secs
+            .unwrap_or(DEFAULT_WATCH_TIMEOUT_SECS)
+            .clamp(1, MAX_WATCH_TIMEOUT_SECS)
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct GetWindowContentsRequest {
     #[schemars(
@@ -279,6 +294,7 @@ impl TmuxMcp {
         Self {
             current_pane_id,
             watch_baselines: Arc::default(),
+            tasks: TaskManager::new(),
         }
     }
 
@@ -658,28 +674,37 @@ impl TmuxMcp {
         Parameters(req): Parameters<WatchPaneRequest>,
         ctx: RequestContext<RoleServer>,
     ) -> String {
+        self.watch(req, ctx.ct.cancelled())
+            .await
+            .unwrap_or_else(|| "Watch cancelled".into())
+    }
+
+    /// The watch_pane loop. Returns None if `cancelled` resolves first.
+    async fn watch(
+        &self,
+        req: WatchPaneRequest,
+        cancelled: impl Future<Output = ()>,
+    ) -> Option<String> {
+        tokio::pin!(cancelled);
         let max_lines = req
             .max_lines
             .unwrap_or(DEFAULT_WATCH_MAX_LINES)
             .clamp(1, MAX_WATCH_MAX_LINES) as usize;
         let debounce = Duration::from_millis(req.debounce_ms.unwrap_or(DEFAULT_WATCH_DEBOUNCE_MS));
-        let timeout_secs = req
-            .timeout_secs
-            .unwrap_or(DEFAULT_WATCH_TIMEOUT_SECS)
-            .clamp(1, MAX_WATCH_TIMEOUT_SECS);
+        let timeout_secs = req.timeout_secs();
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
         let target = match self.resolve_pane_target(&req.target).await {
             Ok(t) => t,
-            Err(e) => return e,
+            Err(e) => return Some(e),
         };
         // display-message falls back to the active pane for a missing target; capture-pane errors.
         if let Err(e) = run_tmux(&["capture-pane", "-p", "-t", &target, "-S", "0", "-E", "0"]).await {
-            return e;
+            return Some(e);
         }
         let pane_id = match resolve_pane_id(&target, "#{pane_id}").await {
             Ok(id) => id,
-            Err(e) => return e,
+            Err(e) => return Some(e),
         };
 
         let stored = self.watch_baselines.lock().unwrap().get(&pane_id).cloned();
@@ -693,7 +718,7 @@ impl TmuxMcp {
                         .insert(pane_id.clone(), b.clone());
                     b
                 }
-                Err(e) => return e,
+                Err(e) => return Some(e),
             },
         };
 
@@ -701,13 +726,13 @@ impl TmuxMcp {
         let mut last_change: Option<Instant> = None;
         loop {
             tokio::select! {
-                _ = ctx.ct.cancelled() => return "Watch cancelled".into(),
+                _ = &mut cancelled => return None,
                 _ = tokio::time::sleep(WATCH_POLL_INTERVAL) => {}
             }
 
             let current = match capture_for_watch(&pane_id).await {
                 Ok(c) => c,
-                Err(e) => return e,
+                Err(e) => return Some(e),
             };
             let now = Instant::now();
             if current != latest {
@@ -722,10 +747,10 @@ impl TmuxMcp {
                     .lock()
                     .unwrap()
                     .insert(pane_id.clone(), latest);
-                return format_diff(&format!("{target} ({pane_id})"), &diff, max_lines);
+                return Some(format_diff(&format!("{target} ({pane_id})"), &diff, max_lines));
             }
             if now >= deadline {
-                return format!("=== {target} ({pane_id}): no changes in {timeout_secs}s ===");
+                return Some(format!("=== {target} ({pane_id}): no changes in {timeout_secs}s ==="));
             }
         }
     }
@@ -786,8 +811,65 @@ impl TmuxMcp {
 
 #[tool_handler]
 impl ServerHandler for TmuxMcp {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let client_supports_tasks = context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
+        if request.name == "watch_pane" && client_supports_tasks {
+            let req: WatchPaneRequest = serde_json::from_value(serde_json::Value::Object(
+                request.arguments.unwrap_or_default(),
+            ))
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+            let timeout_secs = req.timeout_secs();
+            // The task manager fails tasks older than their TTL, so outlive the watch timeout.
+            let options = TaskOptions::new().with_ttl_ms((timeout_secs + 60) * 1000);
+            let server = self.clone();
+            let task = self.tasks.spawn(options, move |task_ctx| {
+                Box::pin(async move {
+                    match server.watch(req, task_ctx.cancelled()).await {
+                        Some(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
+                        None => Err(TaskExit::Cancelled),
+                    }
+                })
+            });
+            return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
+        }
+
+        let tcc = ToolCallContext::new(self, request, context);
+        Self::tool_router().call(tcc).await
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks.update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks.cancel_task(&request.task_id)
+    }
+
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+        let capabilities = ServerCapabilities::builder().enable_tools().enable_tasks().build();
+        ServerConfig::new(capabilities).with_instructions(
             "MCP server for interacting with tmux sessions, windows, and panes. \
              Use list_sessions to discover sessions, list_windows to see windows, \
              get_pane_contents to read a specific pane, get_window_contents to read all panes in a window, \
