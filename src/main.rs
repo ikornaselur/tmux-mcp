@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::Result;
 use rmcp::{
     ServerHandler, ServiceExt,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{ServerCapabilities, ServerInfo},
+    handler::server::wrapper::Parameters,
+    model::{ServerCapabilities, ServerConfig},
     service::{RequestContext, RoleServer},
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
@@ -31,7 +31,6 @@ const MAX_WATCH_TIMEOUT_SECS: u64 = 25 * 60;
 
 #[derive(Debug, Clone)]
 struct TmuxMcp {
-    tool_router: ToolRouter<Self>,
     /// The pane ID (e.g. %47) this server process is running in, from $TMUX_PANE.
     current_pane_id: Option<String>,
     /// Last pane contents returned by watch_pane, keyed by pane ID.
@@ -278,7 +277,6 @@ impl TmuxMcp {
     fn new() -> Self {
         let current_pane_id = std::env::var("TMUX_PANE").ok();
         Self {
-            tool_router: Self::tool_router(),
             current_pane_id,
             watch_baselines: Arc::default(),
         }
@@ -788,18 +786,13 @@ impl TmuxMcp {
 
 #[tool_handler]
 impl ServerHandler for TmuxMcp {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            instructions: Some(
-                "MCP server for interacting with tmux sessions, windows, and panes. \
-                 Use list_sessions to discover sessions, list_windows to see windows, \
-                 get_pane_contents to read a specific pane, get_window_contents to read all panes in a window, \
-                 and watch_pane to wait for new output in a pane."
-                    .into(),
-            ),
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            ..Default::default()
-        }
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+            "MCP server for interacting with tmux sessions, windows, and panes. \
+             Use list_sessions to discover sessions, list_windows to see windows, \
+             get_pane_contents to read a specific pane, get_window_contents to read all panes in a window, \
+             and watch_pane to wait for new output in a pane.",
+        )
     }
 }
 

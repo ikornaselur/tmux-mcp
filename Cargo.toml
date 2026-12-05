@@ -4,7 +4,7 @@ version = "0.6.0"
 edition = "2024"
 
 [dependencies]
-rmcp = { version = "0.15", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.12", features = ["server", "macros", "transport-io"] }
 tokio = { version = "1", features = [
   "macros",
   "rt-multi-thread",
