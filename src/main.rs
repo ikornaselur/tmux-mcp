@@ -1,25 +1,41 @@
+use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{ServerCapabilities, ServerInfo},
+    service::{RequestContext, RoleServer},
     schemars, tool, tool_handler, tool_router,
     transport::stdio,
 };
 use serde::Deserialize;
 use tokio::process::Command;
+use tokio::time::Instant;
 use tracing_subscriber::{self, EnvFilter};
 
 const MAX_NAME_LEN: usize = 20;
 const MAX_CMD_LEN: usize = 16;
+
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const WATCH_HISTORY_LINES: u32 = 2000;
+const DEFAULT_WATCH_MAX_LINES: u32 = 50;
+const MAX_WATCH_MAX_LINES: u32 = 1000;
+const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 2000;
+const DEFAULT_WATCH_TIMEOUT_SECS: u64 = 600;
+// Claude Code aborts a stdio tool call that sends nothing for 30 minutes.
+const MAX_WATCH_TIMEOUT_SECS: u64 = 25 * 60;
 
 #[derive(Debug, Clone)]
 struct TmuxMcp {
     tool_router: ToolRouter<Self>,
     /// The pane ID (e.g. %47) this server process is running in, from $TMUX_PANE.
     current_pane_id: Option<String>,
+    /// Last pane contents returned by watch_pane, keyed by pane ID.
+    watch_baselines: Arc<Mutex<HashMap<String, Vec<String>>>>,
 }
 
 // -- Helper types and functions --
@@ -130,6 +146,29 @@ struct GetPaneContentsRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct WatchPaneRequest {
+    #[schemars(
+        description = "Target pane. Formats:\n- \"x\" - pane x in current window\n- \"y.x\" - pane x in window y (current session)\n- \"sess:y.x\" - pane x in window y in session sess\nExamples: \"1\", \"5.1\", \"API:5.1\""
+    )]
+    target: String,
+
+    #[schemars(
+        description = "Maximum number of new lines to return. If more lines appeared, only the last ones are returned. Defaults to 50, max 1000."
+    )]
+    max_lines: Option<u32>,
+
+    #[schemars(
+        description = "Return only after the pane has had no changes for this many milliseconds. Defaults to 2000."
+    )]
+    debounce_ms: Option<u64>,
+
+    #[schemars(
+        description = "Return after this many seconds even if nothing changed, or if the pane never stopped changing. Defaults to 600, max 1500."
+    )]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct GetWindowContentsRequest {
     #[schemars(
         description = "Target window. Formats:\n- \"y\" - window y in current session\n- \"sess:y\" - window y in session sess\nExamples: \"5\", \"API:5\"\nIf omitted, defaults to the current window."
@@ -181,6 +220,57 @@ async fn capture_pane(target: &str, scroll_back: u32) -> String {
     }
 }
 
+async fn capture_for_watch(pane_id: &str) -> Result<Vec<String>, String> {
+    let start_line = format!("-{WATCH_HISTORY_LINES}");
+    let output = run_tmux(&["capture-pane", "-p", "-J", "-t", pane_id, "-S", &start_line]).await?;
+    let mut lines: Vec<String> = output.lines().map(|l| l.trim_end().to_string()).collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    Ok(lines)
+}
+
+struct PaneDiff {
+    lines: Vec<String>,
+    /// No overlap with the old contents was found (screen cleared, TUI redraw, or output
+    /// larger than the capture window), so `lines` is the whole new capture.
+    redrawn: bool,
+}
+
+/// Number of leading lines of `new` that continue the longest possible tail of `old`.
+fn overlap_len(old: &[String], new: &[String]) -> Option<usize> {
+    (0..old.len())
+        .map(|start| &old[start..])
+        .find(|tail| new.starts_with(tail))
+        .map(|tail| tail.len())
+}
+
+fn diff_lines(old: &[String], new: &[String]) -> PaneDiff {
+    // The last line is often edited in place, e.g. a command typed at a shell prompt.
+    for base in [old, &old[..old.len().saturating_sub(1)]] {
+        let overlap = if base.is_empty() { Some(0) } else { overlap_len(base, new) };
+        if let Some(n) = overlap {
+            return PaneDiff { lines: new[n..].to_vec(), redrawn: false };
+        }
+    }
+    PaneDiff { lines: new.to_vec(), redrawn: true }
+}
+
+fn format_diff(target: &str, diff: &PaneDiff, max_lines: usize) -> String {
+    let total = diff.lines.len();
+    let shown = &diff.lines[total.saturating_sub(max_lines)..];
+    let mut header = if diff.redrawn {
+        format!("=== {target}: screen redrawn")
+    } else {
+        format!("=== {target}: {total} new line{}", if total == 1 { "" } else { "s" })
+    };
+    if shown.len() < total {
+        header.push_str(&format!(", showing last {}", shown.len()));
+    }
+    header.push_str(" ===\n");
+    header + &shown.join("\n")
+}
+
 // -- Tool implementations --
 
 #[tool_router]
@@ -190,7 +280,38 @@ impl TmuxMcp {
         Self {
             tool_router: Self::tool_router(),
             current_pane_id,
+            watch_baselines: Arc::default(),
         }
+    }
+
+    /// Resolve a pane target ("x", "y.x" or "sess:y.x") to "sess:window.pane".
+    async fn resolve_pane_target(&self, target: &str) -> Result<String, String> {
+        let t = target.trim().to_string();
+
+        let resolved = if t.contains(':') {
+            // "sess:y.x" - fully qualified
+            if !t.contains('.') {
+                return Err(format!("Invalid target \"{t}\": expected \"sess:window.pane\" but no pane specifier found. Use get_window_contents to read an entire window."));
+            }
+            t
+        } else if t.contains('.') {
+            // "y.x" - window.pane, prepend current session
+            let Some(pane_id) = &self.current_pane_id else {
+                return Err("Not running inside tmux".into());
+            };
+            let session = resolve_pane_id(pane_id, "#{session_name}").await?;
+            format!("{session}:{t}")
+        } else {
+            // "x" - bare pane index, prepend current session:window
+            let Some(pane_id) = &self.current_pane_id else {
+                return Err("Not running inside tmux".into());
+            };
+            let current_window =
+                resolve_pane_id(pane_id, "#{session_name}:#{window_index}").await?;
+            format!("{current_window}.{t}")
+        };
+
+        Ok(resolved)
     }
 
     #[tool(
@@ -523,36 +644,92 @@ impl TmuxMcp {
         Parameters(req): Parameters<GetPaneContentsRequest>,
     ) -> String {
         let scroll_back = req.scroll_back_lines.unwrap_or(0);
-        let t = req.target.trim().to_string();
-
-        // Resolve target to session:window.pane format.
-        let target = if t.contains(':') {
-            // "sess:y.x" - fully qualified
-            if !t.contains('.') {
-                return format!("Invalid target \"{t}\": expected \"sess:window.pane\" but no pane specifier found. Use get_window_contents to read an entire window.");
-            }
-            t
-        } else if t.contains('.') {
-            // "y.x" - window.pane, prepend current session
-            let Some(pane_id) = &self.current_pane_id else {
-                return "Not running inside tmux".into();
-            };
-            match resolve_pane_id(pane_id, "#{session_name}").await {
-                Ok(session) => format!("{session}:{t}"),
-                Err(e) => return e,
-            }
-        } else {
-            // "x" - bare pane index, prepend current session:window
-            let Some(pane_id) = &self.current_pane_id else {
-                return "Not running inside tmux".into();
-            };
-            match resolve_pane_id(pane_id, "#{session_name}:#{window_index}").await {
-                Ok(current_window) => format!("{current_window}.{t}"),
-                Err(e) => return e,
-            }
+        let target = match self.resolve_pane_target(&req.target).await {
+            Ok(t) => t,
+            Err(e) => return e,
         };
 
         capture_pane(&target, scroll_back).await
+    }
+
+    #[tool(
+        description = "Wait for new output in a tmux pane. Blocks until the pane changes and then has no further changes for debounce_ms, and returns the new lines. The server remembers what it last returned for each pane, so call it again to keep watching without missing output. The first call for a pane only reports changes made after the call."
+    )]
+    async fn watch_pane(
+        &self,
+        Parameters(req): Parameters<WatchPaneRequest>,
+        ctx: RequestContext<RoleServer>,
+    ) -> String {
+        let max_lines = req
+            .max_lines
+            .unwrap_or(DEFAULT_WATCH_MAX_LINES)
+            .clamp(1, MAX_WATCH_MAX_LINES) as usize;
+        let debounce = Duration::from_millis(req.debounce_ms.unwrap_or(DEFAULT_WATCH_DEBOUNCE_MS));
+        let timeout_secs = req
+            .timeout_secs
+            .unwrap_or(DEFAULT_WATCH_TIMEOUT_SECS)
+            .clamp(1, MAX_WATCH_TIMEOUT_SECS);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+
+        let target = match self.resolve_pane_target(&req.target).await {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        // display-message falls back to the active pane for a missing target; capture-pane errors.
+        if let Err(e) = run_tmux(&["capture-pane", "-p", "-t", &target, "-S", "0", "-E", "0"]).await {
+            return e;
+        }
+        let pane_id = match resolve_pane_id(&target, "#{pane_id}").await {
+            Ok(id) => id,
+            Err(e) => return e,
+        };
+
+        let stored = self.watch_baselines.lock().unwrap().get(&pane_id).cloned();
+        let baseline = match stored {
+            Some(b) => b,
+            None => match capture_for_watch(&pane_id).await {
+                Ok(b) => {
+                    self.watch_baselines
+                        .lock()
+                        .unwrap()
+                        .insert(pane_id.clone(), b.clone());
+                    b
+                }
+                Err(e) => return e,
+            },
+        };
+
+        let mut latest = baseline.clone();
+        let mut last_change: Option<Instant> = None;
+        loop {
+            tokio::select! {
+                _ = ctx.ct.cancelled() => return "Watch cancelled".into(),
+                _ = tokio::time::sleep(WATCH_POLL_INTERVAL) => {}
+            }
+
+            let current = match capture_for_watch(&pane_id).await {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            let now = Instant::now();
+            if current != latest {
+                latest = current;
+                last_change = Some(now);
+            }
+
+            let settled = last_change.is_some_and(|t| now - t >= debounce);
+            if (settled || now >= deadline) && latest != baseline {
+                let diff = diff_lines(&baseline, &latest);
+                self.watch_baselines
+                    .lock()
+                    .unwrap()
+                    .insert(pane_id.clone(), latest);
+                return format_diff(&format!("{target} ({pane_id})"), &diff, max_lines);
+            }
+            if now >= deadline {
+                return format!("=== {target} ({pane_id}): no changes in {timeout_secs}s ===");
+            }
+        }
     }
 
     #[tool(
@@ -616,7 +793,8 @@ impl ServerHandler for TmuxMcp {
             instructions: Some(
                 "MCP server for interacting with tmux sessions, windows, and panes. \
                  Use list_sessions to discover sessions, list_windows to see windows, \
-                 get_pane_contents to read a specific pane, and get_window_contents to read all panes in a window."
+                 get_pane_contents to read a specific pane, get_window_contents to read all panes in a window, \
+                 and watch_pane to wait for new output in a pane."
                     .into(),
             ),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
@@ -641,4 +819,64 @@ async fn main() -> Result<()> {
 
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(s: &[&str]) -> Vec<String> {
+        s.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn appended_lines() {
+        let d = diff_lines(&lines(&["a", "b"]), &lines(&["a", "b", "c", "d"]));
+        assert_eq!(d.lines, lines(&["c", "d"]));
+        assert!(!d.redrawn);
+    }
+
+    #[test]
+    fn scrolled_out_of_capture_window() {
+        let d = diff_lines(&lines(&["a", "b", "c"]), &lines(&["b", "c", "d"]));
+        assert_eq!(d.lines, lines(&["d"]));
+        assert!(!d.redrawn);
+    }
+
+    #[test]
+    fn last_line_edited_in_place() {
+        let d = diff_lines(
+            &lines(&["out", "$"]),
+            &lines(&["out", "$ make", "building", "$"]),
+        );
+        assert_eq!(d.lines, lines(&["$ make", "building", "$"]));
+        assert!(!d.redrawn);
+    }
+
+    #[test]
+    fn single_prompt_line_baseline() {
+        let d = diff_lines(&lines(&["$"]), &lines(&["$ ls", "file", "$"]));
+        assert_eq!(d.lines, lines(&["$ ls", "file", "$"]));
+        assert!(!d.redrawn);
+    }
+
+    #[test]
+    fn no_overlap_is_redraw() {
+        let d = diff_lines(&lines(&["a", "b"]), &lines(&["x", "y"]));
+        assert_eq!(d.lines, lines(&["x", "y"]));
+        assert!(d.redrawn);
+    }
+
+    #[test]
+    fn empty_baseline_returns_everything() {
+        let d = diff_lines(&[], &lines(&["x"]));
+        assert_eq!(d.lines, lines(&["x"]));
+        assert!(!d.redrawn);
+    }
+
+    #[test]
+    fn format_truncates_to_last_lines() {
+        let d = PaneDiff { lines: lines(&["1", "2", "3"]), redrawn: false };
+        assert_eq!(format_diff("t", &d, 2), "=== t: 3 new lines, showing last 2 ===\n2\n3");
+    }
 }
