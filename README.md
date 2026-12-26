@@ -48,6 +48,24 @@ Get the contents of all panes in a window.
 - `"5"` - window 5 in current session
 - `"API:5"` - window 5 in session API
 
+### watch_pane
+
+Wait for new output in a pane and return the new lines.
+
 ### get_current_session / get_current_window
 
 Get the session/window this MCP server is running in.
+
+## Secret redaction
+
+Pane contents, pane titles and window names are checked for secrets before they are returned, and
+each secret is replaced with `********`. Detected are:
+
+- known formats, such as AWS, GitHub, Slack, Stripe and LLM provider keys, JWTs, private keys, and
+  credentials in URLs and `Authorization` or `Cookie` headers
+- values with a telling name, such as `DB_PASSWORD=...`, `"apiKey": "..."` or `--token ...`
+- long strings that look randomly generated
+
+This is best effort, not a security boundary. Not detected are, for example, a password without a
+name next to it, or a plain hex key without one, since that looks the same as a git commit or a
+checksum.

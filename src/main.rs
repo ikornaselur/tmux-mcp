@@ -1,3 +1,5 @@
+mod redact;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::process::Stdio;
@@ -23,8 +25,13 @@ use tokio::process::Command;
 use tokio::time::Instant;
 use tracing_subscriber::{self, EnvFilter};
 
+use redact::{redact, redact_from};
+
 const MAX_NAME_LEN: usize = 20;
 const MAX_CMD_LEN: usize = 16;
+
+/// Lines read above the requested ones, to recognize secrets that begin there.
+const REDACT_CONTEXT_LINES: u32 = 200;
 
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WATCH_HISTORY_LINES: u32 = 2000;
@@ -221,17 +228,36 @@ async fn resolve_pane_id(pane_id: &str, format: &str) -> Result<String, String> 
         .map(|s| s.trim().to_string())
 }
 
+/// Pane contents with secrets masked.
 async fn capture_pane(target: &str, scroll_back: u32) -> String {
-    let start_line = if scroll_back > 0 {
-        format!("-{scroll_back}")
-    } else {
-        "0".to_string()
-    };
-
-    match run_tmux(&["capture-pane", "-p", "-J", "-t", target, "-S", &start_line]).await {
-        Ok(contents) => contents,
+    match capture_with_context(target, scroll_back).await {
+        Ok((text, from)) => redact_from(&text, from),
         Err(e) => format!("Error capturing {target}: {e}\n"),
     }
+}
+
+/// Capture the pane with extra lines above. Returns the text and where the requested part begins,
+/// which can be in the middle of a wrapped line.
+async fn capture_with_context(target: &str, scroll_back: u32) -> Result<(String, usize), String> {
+    let start_line = format!("-{scroll_back}");
+    let context_start = format!("-{}", scroll_back.saturating_add(REDACT_CONTEXT_LINES));
+    let nanos = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+    let marker = format!("tmux-mcp-{nanos}");
+    // One tmux call, so that the pane does not change between the two captures.
+    let output = run_tmux(&[
+        "capture-pane", "-p", "-J", "-t", target, "-S", &start_line, ";",
+        "display-message", "-p", "-t", target, &marker, ";",
+        "capture-pane", "-p", "-J", "-t", target, "-S", &context_start,
+    ])
+    .await?;
+
+    let (requested, with_context) = output
+        .split_once(&format!("{marker}\n"))
+        .ok_or("unexpected output from tmux")?;
+    Ok(match with_context.strip_suffix(requested) {
+        Some(context) => (with_context.to_string(), context.len()),
+        None => (requested.to_string(), 0),
+    })
 }
 
 async fn capture_for_watch(pane_id: &str) -> Result<Vec<String>, String> {
@@ -268,6 +294,12 @@ fn diff_lines(old: &[String], new: &[String]) -> PaneDiff {
         }
     }
     PaneDiff { lines: new.to_vec(), redrawn: true }
+}
+
+/// The last `count` lines with secrets masked. The lines before them serve as context.
+fn redact_last_lines(lines: &[String], count: usize) -> Vec<String> {
+    let redacted = redact(&lines.join("\n"));
+    redacted.split('\n').skip(lines.len() - count).map(String::from).collect()
 }
 
 fn format_diff(target: &str, diff: &PaneDiff, max_lines: usize) -> String {
@@ -422,7 +454,7 @@ impl TmuxMcp {
                 out.push_str(&format!(
                     "  {}:  {}  {} pane{}\n",
                     win_idx,
-                    truncate(win_name, MAX_NAME_LEN),
+                    truncate(&redact(win_name), MAX_NAME_LEN),
                     pane_count,
                     if pane_count == 1 { "" } else { "s" }
                 ));
@@ -535,7 +567,7 @@ impl TmuxMcp {
                     let pcount: u32 = w.pane_count.parse().unwrap_or(0);
                     let mut cols = vec![
                         key.clone(),
-                        truncate(&w.name, MAX_NAME_LEN),
+                        truncate(&redact(&w.name), MAX_NAME_LEN),
                         format!(
                             "{} pane{}",
                             pcount,
@@ -564,7 +596,7 @@ impl TmuxMcp {
             out.push_str(&format!(
                 "{}:  {}  {} pane{}",
                 key,
-                truncate(&w.name, MAX_NAME_LEN),
+                truncate(&redact(&w.name), MAX_NAME_LEN),
                 pcount,
                 if pcount == 1 { "" } else { "s" }
             ));
@@ -623,10 +655,13 @@ impl TmuxMcp {
             return "Not running inside tmux (TMUX_PANE not set)".into();
         };
 
-        match resolve_pane_id(pane_id, "#{session_name}:#{window_index} (window: #{window_name})")
+        match resolve_pane_id(pane_id, "#{session_name}:#{window_index}\t#{window_name}")
             .await
         {
-            Ok(info) => info,
+            Ok(info) => {
+                let (window, name) = info.split_once('\t').unwrap_or((&info, ""));
+                format!("{window} (window: {})", redact(name))
+            }
             Err(e) => e,
         }
     }
@@ -645,13 +680,16 @@ impl TmuxMcp {
         )
         .await
         {
-            Ok(info) => info,
+            Ok(info) => match info.split_once('\t') {
+                Some((window, rest)) => format!("{window}\t{}", redact(rest)),
+                None => info,
+            },
             Err(e) => e,
         }
     }
 
     #[tool(
-        description = "Get the contents of a specific tmux pane. Supports scrollback history."
+        description = "Get the contents of a specific tmux pane. Supports scrollback history. Secrets (passwords, tokens, keys) are detected automatically and replaced with ********, so that is not the real value."
     )]
     async fn get_pane_contents(
         &self,
@@ -667,7 +705,7 @@ impl TmuxMcp {
     }
 
     #[tool(
-        description = "Wait for new output in a tmux pane. Blocks until the pane changes and then has no further changes for debounce_ms, and returns the new lines. The server remembers what it last returned for each pane, so call it again to keep watching without missing output. The first call for a pane only reports changes made after the call."
+        description = "Wait for new output in a tmux pane. Blocks until the pane changes and then has no further changes for debounce_ms, and returns the new lines. The server remembers what it last returned for each pane, so call it again to keep watching without missing output. The first call for a pane only reports changes made after the call. Secrets (passwords, tokens, keys) are detected automatically and replaced with ********, so that is not the real value."
     )]
     async fn watch_pane(
         &self,
@@ -742,7 +780,9 @@ impl TmuxMcp {
 
             let settled = last_change.is_some_and(|t| now - t >= debounce);
             if (settled || now >= deadline) && latest != baseline {
-                let diff = diff_lines(&baseline, &latest);
+                // Compare the real contents, so that a change inside a secret counts too.
+                let mut diff = diff_lines(&baseline, &latest);
+                diff.lines = redact_last_lines(&latest, diff.lines.len());
                 self.watch_baselines
                     .lock()
                     .unwrap()
@@ -756,7 +796,7 @@ impl TmuxMcp {
     }
 
     #[tool(
-        description = "Get the contents of all panes in a tmux window. Supports scrollback history. If target is omitted, defaults to the current window."
+        description = "Get the contents of all panes in a tmux window. Supports scrollback history. If target is omitted, defaults to the current window. Secrets (passwords, tokens, keys) are detected automatically and replaced with ********, so that is not the real value."
     )]
     async fn get_window_contents(
         &self,
@@ -801,7 +841,10 @@ impl TmuxMcp {
                 continue;
             }
 
-            output.push_str(&format!("=== Pane {pane_target} ({}) ===\n", line));
+            // Shells often put the running command in the title.
+            let fields: Vec<String> = line.split('\t').map(redact).collect();
+            let info = fields[1..].join("\t");
+            output.push_str(&format!("=== Pane {pane_target} ({pane_target}\t{info}) ===\n"));
             output.push_str(&capture_pane(pane_target, scroll_back).await);
             output.push('\n');
         }
@@ -873,7 +916,8 @@ impl ServerHandler for TmuxMcp {
             "MCP server for interacting with tmux sessions, windows, and panes. \
              Use list_sessions to discover sessions, list_windows to see windows, \
              get_pane_contents to read a specific pane, get_window_contents to read all panes in a window, \
-             and watch_pane to wait for new output in a pane.",
+             and watch_pane to wait for new output in a pane. \
+             Secrets in pane contents are replaced with ********.",
         )
     }
 }
