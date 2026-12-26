@@ -5,8 +5,9 @@
 //! 2. names: the value in `DB_PASSWORD=...`, `"apiKey": "..."`, `--token ...`
 //! 3. randomness: long strings that look generated
 //!
-//! Plain hex and UUIDs only count when a name gives them away, since a random hex key cannot be
-//! told apart from a git commit or a checksum.
+//! Hex looks the same in a key and in a checksum. Above the length of a git commit it is masked,
+//! unless the line says that it is a checksum. Shorter hex and UUIDs only count when a name gives
+//! them away.
 
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -40,6 +41,7 @@ pub fn redact_from(text: &str, from: usize) -> String {
     find_private_keys(text, &mut ranges);
     find_named_values(text, &mut ranges);
     find_random_strings(text, &mut ranges);
+    find_long_hex(text, &mut ranges);
     mask(text, ranges, from)
 }
 
@@ -460,6 +462,29 @@ fn find_random_strings(text: &str, out: &mut Vec<Range<usize>>) {
     }
 }
 
+/// Hex that is longer than a git commit, such as a key from `openssl rand -hex 32`.
+fn find_long_hex(text: &str, out: &mut Vec<Range<usize>>) {
+    let checksum_before =
+        regex!(r"(?i)(?:sha-?\d|md5|blake|digest|checksum|integrity|hash|commit|\bzh:)[^\n]*$");
+    // As printed by sha256sum.
+    let file_after = regex!(r"^(?:  | \*)\S");
+    for caps in regex!(r"\b(?:0x)?([0-9a-fA-F]{41,})\b").captures_iter(text) {
+        let m = caps.get(1).unwrap();
+        let line_start = text[..m.start()].rfind('\n').map_or(0, |i| i + 1);
+        let before = &text[line_start..m.start()];
+        let after = &text[m.end()..];
+        let in_path = before.ends_with('/') || after.starts_with('/');
+        if !in_path
+            && !checksum_before.is_match(before)
+            && !file_after.is_match(after)
+            && m.as_str().bytes().any(|b| b.is_ascii_alphabetic())
+            && entropy(m.as_str()) >= 3.0
+        {
+            out.push(m.range());
+        }
+    }
+}
+
 /// Generated strings of upper case, lower case and digits change between these at more than half
 /// of the steps. Identifiers and paths do so much less, also when their entropy is as high.
 fn is_random_mixed(s: &str) -> bool {
@@ -648,6 +673,7 @@ mod tests {
             "q7Xv-2LmP_9sKdR4tYw8ZbN3cVfG6hJ1",
             "k3j9x7q2m5v8z1n4b6t0w3r5y7p9s2d4",
             "JBSW2Y3DPEHPK3PX7M2QK5ZT",
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         ] {
             assert_eq!(redact(&format!("value {secret} end")), format!("value {MASK} end"));
         }
@@ -662,6 +688,10 @@ mod tests {
             "\"integrity\": \"sha512-Zk3vQ9xT7mLp2Rw8Yb4NZk3vQ9xT7mLp2Rw8Yb4N/A==\"",
             "256 SHA256:Zk3vQ9xT7mLp2Rw8Yb4NZk3vQ9xT7mLp2Rw8Yb4N dev@host (ED25519)",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJb4NZk3vQ9xT7mLp2Rw8Yb4N dev@host",
+            "9b7c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c  app.tar.gz",
+            "checksum = \"9b7c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c\"",
+            "containers/9b7c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c/log",
+            "0000000000000000000000000000000000000000000000000000000000000000",
             "avx512vp2intersectvlintrin.h",
             "target/debug/build/tmux-mcp/e5f4c3b7fb4f7c5f/out/tmux_mcp-e5f4c3b7fb4f7c5f",
             "getUserByIdFromHTTP2ServerWithRetry3Times",

@@ -64,8 +64,9 @@ each secret is replaced with `********`. Detected are:
 - known formats, such as AWS, GitHub, Slack, Stripe and LLM provider keys, JWTs, private keys, and
   credentials in URLs and `Authorization` or `Cookie` headers
 - values with a telling name, such as `DB_PASSWORD=...`, `"apiKey": "..."` or `--token ...`
-- long strings that look randomly generated
+- long strings that look randomly generated, including hex of more than 40 characters unless it is
+  marked as a checksum
 
 This is best effort, not a security boundary. Not detected are, for example, a password without a
-name next to it, or a plain hex key without one, since that looks the same as a git commit or a
-checksum.
+name next to it, or a hex key of up to 40 characters without one, since that looks the same as a git
+commit.
